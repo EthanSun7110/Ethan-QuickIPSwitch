@@ -14,6 +14,7 @@ namespace QuickIPSwitch
         private readonly ComboBox _adapterBox;
         private readonly Button _refreshBtn;
         private readonly System.Windows.Forms.Timer _refreshResetTimer;
+        private readonly FlowLayoutPanel _quickChannelBar;
 
         // Card 1: Live monitor & IPs
         private readonly Label _liveProtocolBadge;
@@ -37,11 +38,13 @@ namespace QuickIPSwitch
         private readonly Label _purityBadge;
         private readonly Label _purityDetailLabel;
 
-        // Card 3: Proxy adaptation
+        // Card 3: Proxy & Accelerator adaptation (separated)
         private readonly Label _proxyStatusLabel;
+        private readonly Label _accStatusLabel;
         private readonly Button _btnFlushDns;
         private readonly Button _btnSysProxy;
         private readonly CheckBox _chkAutoFlushDns;
+        private string _lastAdapterSignature = "";
 
         private readonly Label _statusBar;
         private readonly ToolTip _toolTip;
@@ -53,7 +56,8 @@ namespace QuickIPSwitch
         private Thread _wakeupThread;
 
         private bool _isBusy;
-        private bool _isProbingLive;
+        private int _probeGen;
+        private bool _suppressAdapterEvent;
         private bool _isTestingSpeed;
         private bool _isTestingPurity;
         private bool _reallyExiting;
@@ -83,7 +87,7 @@ namespace QuickIPSwitch
             FormBorderStyle = FormBorderStyle.FixedSingle;
             MaximizeBox = false;
             StartPosition = FormStartPosition.CenterScreen;
-            ClientSize = new Size(524, 574);
+            ClientSize = new Size(524, 632);
             BackColor = BgDark;
             ForeColor = TextPrimary;
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -125,8 +129,20 @@ namespace QuickIPSwitch
                 _refreshBtn.ForeColor = Color.White;
             };
 
+            // --- Quick Simultaneous Multi-Channel Switcher Bar (Physical + Proxy + Accelerators at a glance) ---
+            _quickChannelBar = new FlowLayoutPanel
+            {
+                Location = new Point(16, 44),
+                Size = new Size(492, 30),
+                BackColor = Color.Transparent,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                AutoScroll = false
+            };
+            Controls.Add(_quickChannelBar);
+
             // --- Card 1: Real-time IPv4/IPv6 Monitor & Click-to-Copy IPs ---
-            Panel cardNet = CreateCard(new Point(16, 48), new Size(492, 178));
+            Panel cardNet = CreateCard(new Point(16, 78), new Size(492, 178));
             Controls.Add(cardNet);
 
             _liveProtocolBadge = new Label
@@ -221,23 +237,23 @@ namespace QuickIPSwitch
             cardNet.Controls.Add(_geoLabel);
 
             // --- Protocol Switch Buttons ---
-            _btnIpv4Only = CreateFlatBtn("仅 IPv4\r\n(禁用 IPv6)", new Point(16, 236), new Size(156, 48), Color.FromArgb(37, 99, 185), Color.White);
+            _btnIpv4Only = CreateFlatBtn("仅 IPv4\r\n(禁用 IPv6)", new Point(16, 266), new Size(156, 48), Color.FromArgb(37, 99, 185), Color.White);
             _btnIpv4Only.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnIpv4Only.Click += (s, e) => SwitchMode(true, false, "仅 IPv4");
             Controls.Add(_btnIpv4Only);
 
-            _btnDualStack = CreateFlatBtn("双栈 (默认)\r\nIPv4 + IPv6", new Point(184, 236), new Size(156, 48), Color.FromArgb(22, 130, 88), Color.White);
+            _btnDualStack = CreateFlatBtn("双栈 (默认)\r\nIPv4 + IPv6", new Point(184, 266), new Size(156, 48), Color.FromArgb(22, 130, 88), Color.White);
             _btnDualStack.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnDualStack.Click += (s, e) => SwitchMode(true, true, "双栈 (IPv4 + IPv6)");
             Controls.Add(_btnDualStack);
 
-            _btnIpv6Only = CreateFlatBtn("仅 IPv6\r\n(禁用 IPv4)", new Point(352, 236), new Size(156, 48), Color.FromArgb(154, 88, 42), Color.White);
+            _btnIpv6Only = CreateFlatBtn("仅 IPv6\r\n(禁用 IPv4)", new Point(352, 266), new Size(156, 48), Color.FromArgb(154, 88, 42), Color.White);
             _btnIpv6Only.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _btnIpv6Only.Click += (s, e) => SwitchMode(false, true, "仅 IPv6");
             Controls.Add(_btnIpv6Only);
 
             // --- Card 2: Speed Test & IP Purity Test ---
-            Panel cardTools = CreateCard(new Point(16, 294), new Size(492, 126));
+            Panel cardTools = CreateCard(new Point(16, 324), new Size(492, 126));
             Controls.Add(cardTools);
 
             cardTools.Controls.Add(new Label
@@ -288,34 +304,60 @@ namespace QuickIPSwitch
             };
             cardTools.Controls.Add(_purityDetailLabel);
 
-            // --- Card 3: Proxy Client Adaptation (FlClash / Clash / v2rayN etc.) ---
-            Panel cardProxy = CreateCard(new Point(16, 430), new Size(492, 104));
+            // --- Card 3: Proxy & Accelerator Adaptation (Clearly Separated) ---
+            Panel cardProxy = CreateCard(new Point(16, 460), new Size(492, 128));
             Controls.Add(cardProxy);
 
             cardProxy.Controls.Add(new Label
             {
-                Text = "代理 & 加速器适配（FlClash / Clash / UU / 雷神 / VK / AK 等）",
+                Text = "代理软件 & 游戏加速器实时状态",
                 Location = new Point(12, 9),
                 AutoSize = true,
                 Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(203, 213, 225)
             });
 
+            cardProxy.Controls.Add(new Label
+            {
+                Text = "代理软件：",
+                Location = new Point(12, 34),
+                AutoSize = true,
+                ForeColor = TextMuted,
+                Font = new Font("Microsoft YaHei UI", 8.5f)
+            });
             _proxyStatusLabel = new Label
             {
-                Text = "正在检测代理软件...",
-                Location = new Point(12, 34),
-                Size = new Size(468, 22),
-                ForeColor = Color.FromArgb(134, 239, 172),
-                Font = new Font("Microsoft YaHei UI", 8.5f)
+                Text = "检测中...",
+                Location = new Point(84, 34),
+                Size = new Size(396, 20),
+                ForeColor = TextMuted,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold)
             };
             cardProxy.Controls.Add(_proxyStatusLabel);
 
-            _btnFlushDns = CreateFlatBtn("刷新 DNS", new Point(12, 62), new Size(92, 28), Color.FromArgb(50, 56, 68), Color.White);
+            cardProxy.Controls.Add(new Label
+            {
+                Text = "游戏加速器：",
+                Location = new Point(12, 58),
+                AutoSize = true,
+                ForeColor = TextMuted,
+                Font = new Font("Microsoft YaHei UI", 8.5f)
+            });
+            _accStatusLabel = new Label
+            {
+                Text = "检测中...",
+                Location = new Point(96, 58),
+                Size = new Size(384, 20),
+                ForeColor = TextMuted,
+                Font = new Font("Microsoft YaHei UI", 8.5f, FontStyle.Bold)
+            };
+            cardProxy.Controls.Add(_accStatusLabel);
+
+            _btnFlushDns = CreateFlatBtn("刷新 DNS", new Point(12, 86), new Size(92, 28), Color.FromArgb(50, 56, 68), Color.White);
             _btnFlushDns.Click += OnFlushDnsClick;
             cardProxy.Controls.Add(_btnFlushDns);
 
-            _btnSysProxy = CreateFlatBtn("系统代理: 检测中", new Point(112, 62), new Size(134, 28), Color.FromArgb(50, 56, 68), Color.White);
+            _btnSysProxy = CreateFlatBtn("系统代理: 检测中", new Point(112, 86), new Size(134, 28), Color.FromArgb(50, 56, 68), Color.White);
             _btnSysProxy.Click += OnToggleSysProxyClick;
             cardProxy.Controls.Add(_btnSysProxy);
 
@@ -323,7 +365,7 @@ namespace QuickIPSwitch
             {
                 Text = "切换协议后自动清 DNS",
                 Checked = true,
-                Location = new Point(260, 66),
+                Location = new Point(260, 90),
                 AutoSize = true,
                 ForeColor = TextMuted,
                 Font = new Font("Microsoft YaHei UI", 8.5f)
@@ -333,8 +375,8 @@ namespace QuickIPSwitch
             // --- Bottom Status Bar ---
             _statusBar = new Label
             {
-                Text = "就绪 · 每 5 秒自动监测实时 IPv4/IPv6 出口",
-                Location = new Point(16, 544),
+                Text = "就绪 · 每 5 秒自动监测实时 IPv4/IPv6 与代理/加速器状态",
+                Location = new Point(16, 600),
                 Size = new Size(492, 20),
                 ForeColor = Color.FromArgb(145, 210, 165),
                 Font = new Font("Microsoft YaHei UI", 8.5f)
@@ -473,6 +515,12 @@ namespace QuickIPSwitch
 
         private void LoadAdapters(bool keepSelection)
         {
+            List<AdapterItem> adapters = NetSwitchHelper.GetAdapters();
+            ApplyAdapterList(adapters, keepSelection, true);
+        }
+
+        private void ApplyAdapterList(List<AdapterItem> adapters, bool keepSelection, bool triggerChangeIfSame)
+        {
             string prevGuid = null;
             if (keepSelection)
             {
@@ -480,25 +528,123 @@ namespace QuickIPSwitch
                 if (prev != null) prevGuid = prev.Guid;
             }
 
-            List<AdapterItem> adapters = NetSwitchHelper.GetAdapters();
-            _adapterBox.Items.Clear();
-            int selectedIndex = 0;
-            for (int i = 0; i < adapters.Count; i++)
+            _lastAdapterSignature = BuildAdapterSignature(adapters);
+            _suppressAdapterEvent = true;
+            try
             {
-                _adapterBox.Items.Add(adapters[i]);
-                if (prevGuid != null && string.Equals(adapters[i].Guid, prevGuid, StringComparison.OrdinalIgnoreCase))
+                _adapterBox.BeginUpdate();
+                _adapterBox.Items.Clear();
+                int selectedIndex = 0;
+                bool keptSame = false;
+                for (int i = 0; i < adapters.Count; i++)
                 {
-                    selectedIndex = i;
+                    _adapterBox.Items.Add(adapters[i]);
+                    if (prevGuid != null && string.Equals(adapters[i].Guid, prevGuid, StringComparison.OrdinalIgnoreCase))
+                    {
+                        selectedIndex = i;
+                        keptSame = true;
+                    }
+                }
+
+                if (_adapterBox.Items.Count > 0)
+                {
+                    _adapterBox.SelectedIndex = selectedIndex;
+                }
+                else
+                {
+                    _modeBadge.Text = "无可用网卡";
+                }
+                _adapterBox.EndUpdate();
+
+                RebuildQuickChannelBar(adapters);
+
+                if (_adapterBox.Items.Count > 0 && (!keptSame || triggerChangeIfSame))
+                {
+                    _suppressAdapterEvent = false;
+                    OnAdapterChanged();
                 }
             }
-
-            if (_adapterBox.Items.Count > 0)
+            finally
             {
-                _adapterBox.SelectedIndex = selectedIndex;
+                _suppressAdapterEvent = false;
             }
-            else
+        }
+
+        private void RebuildQuickChannelBar(List<AdapterItem> adapters)
+        {
+            var current = _adapterBox.SelectedItem as AdapterItem;
+            string curGuid = current != null ? current.Guid : null;
+
+            _quickChannelBar.SuspendLayout();
+            _quickChannelBar.Controls.Clear();
+
+            int shown = 0;
+            foreach (AdapterItem a in adapters)
             {
-                _modeBadge.Text = "无可用网卡";
+                if (a.Status != System.Net.NetworkInformation.OperationalStatus.Up) continue;
+                if (shown >= 4) break;
+                shown++;
+
+                bool isSelected = (curGuid != null && string.Equals(curGuid, a.Guid, StringComparison.OrdinalIgnoreCase));
+                string prefix = a.IsProxyTun ? "🌐 " : (a.IsAccelerator ? "🎮 " : "● ");
+                string shortName = a.Name;
+                if (shortName.Length > 12) shortName = shortName.Substring(0, 12);
+                string btnText = prefix + shortName;
+
+                Color bg, fg;
+                if (isSelected)
+                {
+                    bg = a.IsProxyTun ? Color.FromArgb(2, 132, 199)
+                        : (a.IsAccelerator ? Color.FromArgb(124, 58, 237) : Color.FromArgb(22, 130, 88));
+                    fg = Color.White;
+                }
+                else
+                {
+                    bg = Color.FromArgb(40, 45, 56);
+                    fg = a.IsProxyTun ? Color.FromArgb(125, 211, 252)
+                        : (a.IsAccelerator ? Color.FromArgb(196, 181, 253) : TextPrimary);
+                }
+
+                Button pill = new Button
+                {
+                    Text = btnText,
+                    AutoSize = true,
+                    Height = 25,
+                    FlatStyle = FlatStyle.Flat,
+                    BackColor = bg,
+                    ForeColor = fg,
+                    Font = new Font("Microsoft YaHei UI", 8f, isSelected ? FontStyle.Bold : FontStyle.Regular),
+                    Cursor = Cursors.Hand,
+                    Margin = new Padding(0, 2, 6, 0),
+                    Padding = new Padding(6, 0, 6, 0)
+                };
+                pill.FlatAppearance.BorderSize = isSelected ? 0 : 1;
+                pill.FlatAppearance.BorderColor = Color.FromArgb(65, 72, 88);
+
+                string targetGuid = a.Guid;
+                pill.Click += (s, e) => SelectAdapterByGuid(targetGuid);
+                _quickChannelBar.Controls.Add(pill);
+            }
+            _quickChannelBar.ResumeLayout();
+        }
+
+        private void SelectAdapterByGuid(string guid)
+        {
+            for (int i = 0; i < _adapterBox.Items.Count; i++)
+            {
+                var item = _adapterBox.Items[i] as AdapterItem;
+                if (item != null && string.Equals(item.Guid, guid, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_adapterBox.SelectedIndex != i)
+                    {
+                        _adapterBox.SelectedIndex = i;
+                    }
+                    else
+                    {
+                        ProbeLiveAsync();
+                    }
+                    return;
+                }
             }
         }
 
@@ -515,6 +661,7 @@ namespace QuickIPSwitch
 
         private void OnAdapterChanged()
         {
+            if (_suppressAdapterEvent) return;
             var item = _adapterBox.SelectedItem as AdapterItem;
             if (item != null)
             {
@@ -537,6 +684,15 @@ namespace QuickIPSwitch
                     _purityDetailLabel.Text = "点击检测 [" + item.Name + "] 自身出口 IP 纯净度";
                 }
             }
+            // Refresh pill highlight immediately
+            List<AdapterItem> currentList = new List<AdapterItem>();
+            foreach (object obj in _adapterBox.Items)
+            {
+                var a = obj as AdapterItem;
+                if (a != null) currentList.Add(a);
+            }
+            RebuildQuickChannelBar(currentList);
+
             RefreshCurrentState();
             ProbeLiveAsync();
         }
@@ -545,6 +701,22 @@ namespace QuickIPSwitch
         {
             var item = _adapterBox.SelectedItem as AdapterItem;
             if (item == null || _isBusy) return;
+
+            if (item.IsVirtualProxyEntry)
+            {
+                _modeBadge.Text = "通道：加速器本地代理";
+                _locV4Val.Text = item.LocalProxyPort > 0 ? ("127.0.0.1:" + item.LocalProxyPort) : "驱动级加速";
+                _locV6Val.Text = "无";
+                _btnIpv4Only.Enabled = false;
+                _btnDualStack.Enabled = false;
+                _btnIpv6Only.Enabled = false;
+                SetStatus("已选中加速器通道 [" + item.DisplayLabel + "]，可直接测速与纯净度检测", Color.FromArgb(196, 181, 253));
+                return;
+            }
+
+            _btnIpv4Only.Enabled = true;
+            _btnDualStack.Enabled = true;
+            _btnIpv6Only.Enabled = true;
 
             string guid = item.Guid;
             string name = item.Name;
@@ -587,25 +759,41 @@ namespace QuickIPSwitch
             _trayIcon.Text = trayTip.Length > 63 ? trayTip.Substring(0, 63) : trayTip;
         }
 
+        private static string BuildAdapterSignature(List<AdapterItem> adapters)
+        {
+            System.Text.StringBuilder sb = new System.Text.StringBuilder();
+            foreach (AdapterItem a in adapters)
+                sb.Append(a.Guid).Append('|').Append((int)a.Status).Append('|').Append((int)a.Kind).Append('|').Append(a.DisplayLabel).Append(';');
+            return sb.ToString();
+        }
+
         private void ProbeLiveAsync()
         {
-            if (_isProbingLive) return;
             var selectedAdapter = _adapterBox.SelectedItem as AdapterItem;
             string selectedGuid = selectedAdapter != null ? selectedAdapter.Guid : null;
-            _isProbingLive = true;
+            int myGen = Interlocked.Increment(ref _probeGen);
 
             ThreadPool.QueueUserWorkItem(_ =>
             {
                 try
                 {
+                    List<AdapterItem> freshAdapters = NetSwitchHelper.GetAdapters();
+                    string freshSig = BuildAdapterSignature(freshAdapters);
                     ProxyStatusInfo proxy = ProxyHelper.Detect();
                     bool isProxied = proxy.HasActiveProxy || proxy.ActiveAcceleratorAdapters.Count > 0;
                     LiveEgressInfo live = NetworkTester.ProbeLiveEgress(selectedAdapter, isProxied);
 
                     SafeInvoke(() =>
                     {
+                        if (myGen != Thread.VolatileRead(ref _probeGen)) return;
                         _lastProxyStatus = proxy;
-                        // Ensure user didn't switch adapters mid-probe
+
+                        // Auto-sync adapter dropdown + quick pills without freezing UI or wiping current IP!
+                        if (freshSig != _lastAdapterSignature && !_isBusy)
+                        {
+                            ApplyAdapterList(freshAdapters, true, false);
+                        }
+
                         var currentAdapter = _adapterBox.SelectedItem as AdapterItem;
                         if (selectedGuid != null && currentAdapter != null &&
                             !string.Equals(selectedGuid, currentAdapter.Guid, StringComparison.OrdinalIgnoreCase))
@@ -613,18 +801,22 @@ namespace QuickIPSwitch
                             return;
                         }
 
-                        // Proxy / Accelerator notice banner inside Card 1
-                        if (currentAdapter != null && currentAdapter.Kind == AdapterKind.Physical && isProxied)
+                        // Proxy / Accelerator notice banner inside Card 1 (ONLY when actually actively proxying/accelerating!)
+                        if (currentAdapter != null && currentAdapter.Kind == AdapterKind.Physical && (proxy.HasActiveProxy || proxy.HasActiveAccelerator))
                         {
                             List<string> activeNames = new List<string>();
-                            activeNames.AddRange(proxy.DetectedClients);
-                            activeNames.AddRange(proxy.DetectedAccelerators);
-                            if (activeNames.Count == 0)
+                            if (proxy.HasActiveProxy)
                             {
-                                activeNames.AddRange(proxy.ActiveTunAdapters);
-                                activeNames.AddRange(proxy.ActiveAcceleratorAdapters);
+                                if (proxy.ActiveProxyClients.Count > 0) activeNames.AddRange(proxy.ActiveProxyClients);
+                                else if (proxy.ActiveTunAdapters.Count > 0) activeNames.AddRange(proxy.ActiveTunAdapters);
+                                else activeNames.Add("系统代理");
                             }
-                            string byName = activeNames.Count > 0 ? string.Join(" / ", activeNames.ToArray()) : "代理/加速器";
+                            if (proxy.HasActiveAccelerator)
+                            {
+                                if (proxy.ActiveAccelerators.Count > 0) activeNames.AddRange(proxy.ActiveAccelerators);
+                                else if (proxy.ActiveAcceleratorAdapters.Count > 0) activeNames.AddRange(proxy.ActiveAcceleratorAdapters);
+                            }
+                            string byName = string.Join(" / ", activeNames.ToArray());
                             _adapterProxyNotice.Text = string.Format("⚡ 当前正被 {0} 代理/加速 · 下方已绕过直连探测本网卡真实 IP", byName);
                             _adapterProxyNotice.ForeColor = Color.FromArgb(253, 224, 71);
                             _adapterProxyNotice.BackColor = Color.FromArgb(62, 50, 24);
@@ -632,14 +824,14 @@ namespace QuickIPSwitch
                         }
                         else if (currentAdapter != null && currentAdapter.IsProxyTun)
                         {
-                            _adapterProxyNotice.Text = string.Format("🌐 代理虚拟网卡 [{0}] · 下方显示代理节点实际出口", currentAdapter.Name);
+                            _adapterProxyNotice.Text = string.Format("🌐 代理虚拟网卡 [{0}] · 下方显示代理节点实际出口", currentAdapter.DisplayLabel);
                             _adapterProxyNotice.ForeColor = Color.FromArgb(125, 211, 252);
                             _adapterProxyNotice.BackColor = Color.FromArgb(23, 52, 74);
                             _adapterProxyNotice.Visible = true;
                         }
                         else if (currentAdapter != null && currentAdapter.IsAccelerator)
                         {
-                            _adapterProxyNotice.Text = string.Format("🎮 加速器虚拟网卡 [{0}] · 可独立测速与风险/纯净度检测", currentAdapter.Name);
+                            _adapterProxyNotice.Text = string.Format("🎮 加速器虚拟网卡 [{0}] · 可独立测速与风险/纯净度检测", currentAdapter.DisplayLabel);
                             _adapterProxyNotice.ForeColor = Color.FromArgb(196, 181, 253);
                             _adapterProxyNotice.BackColor = Color.FromArgb(46, 32, 74);
                             _adapterProxyNotice.Visible = true;
@@ -681,10 +873,17 @@ namespace QuickIPSwitch
                         geoText += "   (左键点击 IP 复制)";
                         if (_geoLabel.Text != geoText) _geoLabel.Text = geoText;
 
-                        string proxySummary = proxy.SummaryText;
-                        if (_proxyStatusLabel.Text != proxySummary) _proxyStatusLabel.Text = proxySummary;
-                        _proxyStatusLabel.ForeColor = (proxy.DetectedClients.Count > 0 || proxy.HasActiveAccelerator)
-                            ? Color.FromArgb(134, 239, 172)
+                        // Separated Proxy & Accelerator lines in Card 3
+                        string proxyLine = proxy.ProxyLineText;
+                        if (_proxyStatusLabel.Text != proxyLine) _proxyStatusLabel.Text = proxyLine;
+                        _proxyStatusLabel.ForeColor = proxy.HasActiveProxy
+                            ? Color.FromArgb(74, 222, 128)
+                            : TextMuted;
+
+                        string accLine = proxy.AcceleratorLineText;
+                        if (_accStatusLabel.Text != accLine) _accStatusLabel.Text = accLine;
+                        _accStatusLabel.ForeColor = proxy.HasActiveAccelerator
+                            ? Color.FromArgb(196, 181, 253)
                             : TextMuted;
 
                         _btnSysProxy.Text = proxy.SystemProxyEnabled ? "系统代理：已开启" : "系统代理：已关闭";
@@ -693,10 +892,7 @@ namespace QuickIPSwitch
                             : Color.FromArgb(50, 56, 68);
                     });
                 }
-                finally
-                {
-                    _isProbingLive = false;
-                }
+                catch { }
             });
         }
 
@@ -769,8 +965,16 @@ namespace QuickIPSwitch
                     if (res.Success)
                     {
                         _speedResultLabel.ForeColor = Color.FromArgb(74, 222, 128);
-                        _speedResultLabel.Text = string.Format("[{0}] 延迟: {1} ms | 下载: {2:F1} Mbps ({3:F2} MB/s)",
-                            res.TargetNode, res.LatencyMs, res.DownloadMbps, res.DownloadMBps);
+                        if (res.DownloadMbps < 0)
+                        {
+                            _speedResultLabel.Text = string.Format("[{0}] 节点延迟: {1} ms（加速器已限制大文件测速）",
+                                res.TargetNode, res.LatencyMs);
+                        }
+                        else
+                        {
+                            _speedResultLabel.Text = string.Format("[{0}] 延迟: {1} ms | 下载: {2:F1} Mbps ({3:F2} MB/s)",
+                                res.TargetNode, res.LatencyMs, res.DownloadMbps, res.DownloadMBps);
+                        }
                         SetStatus("测速完成 (" + res.TargetNode + ")", Color.FromArgb(74, 222, 128));
                     }
                     else

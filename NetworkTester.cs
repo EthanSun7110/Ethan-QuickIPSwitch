@@ -256,20 +256,26 @@ namespace QuickIPSwitch
             }
         }
 
-        private static string SystemHttpGet(string url, int timeoutMs)
+        private static string SystemHttpGet(string url, int timeoutMs, IWebProxy proxy)
         {
             HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
             req.Method = "GET";
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
-            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuickIPSwitch/2.1";
+            req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) QuickIPSwitch/2.3";
             req.KeepAlive = false;
+            if (proxy != null) req.Proxy = proxy;
             using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
             using (Stream s = resp.GetResponseStream())
             using (StreamReader sr = new StreamReader(s, Encoding.UTF8))
             {
                 return sr.ReadToEnd();
             }
+        }
+
+        private static string SystemHttpGet(string url, int timeoutMs)
+        {
+            return SystemHttpGet(url, timeoutMs, null);
         }
 
         private static string ExtractJsonString(string json, string key)
@@ -290,6 +296,11 @@ namespace QuickIPSwitch
 
         public static LiveEgressInfo ProbeLiveEgress(AdapterItem adapter, bool isProxied)
         {
+            // 0. Process-level accelerator HTTP proxy (e.g. AK加速器 HttpProxy.exe :10727)
+            if (adapter != null && adapter.IsVirtualProxyEntry && adapter.LocalProxyPort > 0)
+            {
+                return ProbeViaHttpProxy(new WebProxy("http://127.0.0.1:" + adapter.LocalProxyPort));
+            }
             // 1. Physical adapter while proxied/accelerated -> bypass directly via IP_UNICAST_IF
             if (adapter != null && adapter.Kind == AdapterKind.Physical && isProxied && (CanBindPhysicalV4(adapter) || CanBindPhysicalV6(adapter)))
             {
@@ -302,7 +313,41 @@ namespace QuickIPSwitch
                 accInfo.IsDirectBypass = false;
                 if (accInfo.ActiveProtocol != "离线") return accInfo;
             }
-            return ProbeSystemEgress();
+            return ProbeSystemEgress(null);
+        }
+
+        private static LiveEgressInfo ProbeViaHttpProxy(IWebProxy proxy)
+        {
+            LiveEgressInfo info = new LiveEgressInfo
+            {
+                ActiveProtocol = "离线",
+                ActiveIp = "未连接",
+                PublicIPv4 = "无",
+                PublicIPv6 = "无",
+                Location = "",
+                Isp = "",
+                IsDirectBypass = false
+            };
+
+            // Try plain HTTP ip-api.com FIRST (fast and works on game accelerator HTTP proxies like AK HttpProxy.exe)
+            try
+            {
+                string json = SystemHttpGet("http://ip-api.com/json/?fields=country,city,isp,org,query", 4000, proxy);
+                string ip = ExtractJsonString(json, "query");
+                if (!string.IsNullOrEmpty(ip))
+                {
+                    info.ActiveIp = ip;
+                    info.ActiveProtocol = ip.Contains(":") ? "IPv6" : "IPv4";
+                    if (ip.Contains(":")) info.PublicIPv6 = ip;
+                    else info.PublicIPv4 = ip;
+                    info.Location = (ExtractJsonString(json, "country") + " " + ExtractJsonString(json, "city")).Trim();
+                    info.Isp = ExtractJsonString(json, "isp");
+                    return info;
+                }
+            }
+            catch { }
+
+            return ProbeSystemEgress(proxy);
         }
 
         private static LiveEgressInfo ProbeDirectPhysicalEgress(AdapterItem adapter)
@@ -380,7 +425,7 @@ namespace QuickIPSwitch
             return info;
         }
 
-        private static LiveEgressInfo ProbeSystemEgress()
+        private static LiveEgressInfo ProbeSystemEgress(IWebProxy proxy)
         {
             LiveEgressInfo info = new LiveEgressInfo
             {
@@ -395,7 +440,7 @@ namespace QuickIPSwitch
 
             try
             {
-                string json = SystemHttpGet("https://api64.ipify.org?format=json", 3500);
+                string json = SystemHttpGet("https://api64.ipify.org?format=json", 3500, proxy);
                 string ip = ExtractJsonString(json, "ip");
                 if (!string.IsNullOrEmpty(ip))
                 {
@@ -416,7 +461,7 @@ namespace QuickIPSwitch
             {
                 try
                 {
-                    string json = SystemHttpGet("https://ipwho.is/", 3500);
+                    string json = SystemHttpGet("https://ipwho.is/", 3500, proxy);
                     string ip = ExtractJsonString(json, "ip");
                     if (!string.IsNullOrEmpty(ip))
                     {
@@ -433,7 +478,7 @@ namespace QuickIPSwitch
             {
                 try
                 {
-                    string json = SystemHttpGet("https://api.ipify.org?format=json", 3000);
+                    string json = SystemHttpGet("https://api.ipify.org?format=json", 3000, proxy);
                     string v4 = ExtractJsonString(json, "ip");
                     if (!string.IsNullOrEmpty(v4) && !v4.Contains(":"))
                     {
@@ -452,7 +497,7 @@ namespace QuickIPSwitch
             {
                 try
                 {
-                    string geoJson = SystemHttpGet("https://api.ip.sb/geoip", 3000);
+                    string geoJson = SystemHttpGet("https://api.ip.sb/geoip", 3000, proxy);
                     string country = ExtractJsonString(geoJson, "country");
                     string city = ExtractJsonString(geoJson, "city");
                     string org = ExtractJsonString(geoJson, "isp");
@@ -468,6 +513,19 @@ namespace QuickIPSwitch
 
         public static SpeedTestResult RunSpeedTest(AdapterItem adapter, bool isProxied, Action<string> onProgress)
         {
+            if (adapter != null && adapter.IsVirtualProxyEntry && adapter.LocalProxyPort > 0)
+            {
+                IWebProxy accProxy = new WebProxy("http://127.0.0.1:" + adapter.LocalProxyPort);
+                SpeedTestResult pRes = RunSystemSpeedTest(onProgress, accProxy);
+                if (pRes.Success)
+                {
+                    pRes.TargetNode = adapter.Name;
+                    return pRes;
+                }
+                // Game accelerator HTTP relays (e.g. AK加速器) often block bulk file downloads (403/405).
+                // Measure real HTTP RTT latency across 4 probes through the accelerator node instead!
+                return RunAcceleratorLatencyFallback(adapter.Name, accProxy, onProgress);
+            }
             if (adapter != null && adapter.Kind == AdapterKind.Physical && isProxied && CanBindPhysicalV4(adapter))
             {
                 return RunDirectPhysicalSpeedTest(adapter, onProgress);
@@ -481,10 +539,49 @@ namespace QuickIPSwitch
                     return accRes;
                 }
             }
-            SpeedTestResult sysRes = RunSystemSpeedTest(onProgress);
+            SpeedTestResult sysRes = RunSystemSpeedTest(onProgress, null);
             if (adapter != null && (adapter.IsProxyTun || adapter.IsAccelerator))
                 sysRes.TargetNode = adapter.Name;
             return sysRes;
+        }
+
+        private static SpeedTestResult RunAcceleratorLatencyFallback(string name, IWebProxy proxy, Action<string> onProgress)
+        {
+            SpeedTestResult res = new SpeedTestResult { TargetNode = name + "·延迟" };
+            try
+            {
+                if (onProgress != null) onProgress("该加速器限制大文件下载，正在测试节点延迟...");
+                int sum = 0, ok = 0;
+                for (int i = 0; i < 4; i++)
+                {
+                    Stopwatch sw = Stopwatch.StartNew();
+                    try
+                    {
+                        SystemHttpGet("http://ip-api.com/json/?fields=query", 3500, proxy);
+                        sw.Stop();
+                        sum += (int)sw.ElapsedMilliseconds;
+                        ok++;
+                    }
+                    catch { }
+                }
+                if (ok > 0)
+                {
+                    res.LatencyMs = sum / ok;
+                    res.DownloadMbps = -1; // Marker: latency-only mode
+                    res.Success = true;
+                }
+                else
+                {
+                    res.Success = false;
+                    res.Error = "加速器节点响应超时";
+                }
+            }
+            catch (Exception ex)
+            {
+                res.Success = false;
+                res.Error = ex.Message;
+            }
+            return res;
         }
 
         private static SpeedTestResult RunDirectPhysicalSpeedTest(AdapterItem adapter, Action<string> onProgress)
@@ -616,7 +713,7 @@ namespace QuickIPSwitch
             return res;
         }
 
-        private static SpeedTestResult RunSystemSpeedTest(Action<string> onProgress)
+        private static SpeedTestResult RunSystemSpeedTest(Action<string> onProgress, IWebProxy proxy)
         {
             SpeedTestResult res = new SpeedTestResult { TargetNode = "代理/默认通道" };
             try
@@ -631,6 +728,7 @@ namespace QuickIPSwitch
                     pingReq.Timeout = 5000;
                     pingReq.ReadWriteTimeout = 5000;
                     pingReq.KeepAlive = false;
+                    if (proxy != null) pingReq.Proxy = proxy;
                     using (HttpWebResponse resp = (HttpWebResponse)pingReq.GetResponse())
                     using (Stream st = resp.GetResponseStream())
                     {
@@ -668,6 +766,7 @@ namespace QuickIPSwitch
                                 dlReq.Timeout = 6000;
                                 dlReq.ReadWriteTimeout = 6000;
                                 dlReq.KeepAlive = false;
+                                if (proxy != null) dlReq.Proxy = proxy;
                                 using (HttpWebResponse resp = (HttpWebResponse)dlReq.GetResponse())
                                 using (Stream st = resp.GetResponseStream())
                                 {
@@ -722,8 +821,10 @@ namespace QuickIPSwitch
             PurityResult res = new PurityResult { BlacklistTotal = DnsblZones.Length };
             try
             {
-                bool directPhysical = (adapter != null && adapter.Kind == AdapterKind.Physical && isProxied && CanBindPhysicalV4(adapter));
-                bool directAccelerator = (adapter != null && adapter.Kind == AdapterKind.Accelerator && CanBindAdapterV4(adapter));
+                bool virtualProxy = (adapter != null && adapter.IsVirtualProxyEntry && adapter.LocalProxyPort > 0);
+                IWebProxy customProxy = virtualProxy ? new WebProxy("http://127.0.0.1:" + adapter.LocalProxyPort) : null;
+                bool directPhysical = (!virtualProxy && adapter != null && adapter.Kind == AdapterKind.Physical && isProxied && CanBindPhysicalV4(adapter));
+                bool directAccelerator = (!virtualProxy && adapter != null && adapter.Kind == AdapterKind.Accelerator && CanBindAdapterV4(adapter));
 
                 string ipApiJson = "";
                 string freeIpJson = "";
@@ -744,12 +845,12 @@ namespace QuickIPSwitch
                 {
                     try
                     {
-                        ipApiJson = SystemHttpGet("http://ip-api.com/json/?fields=status,country,regionName,city,isp,org,as,proxy,hosting,mobile,query", 5000);
+                        ipApiJson = SystemHttpGet("http://ip-api.com/json/?fields=status,country,regionName,city,isp,org,as,proxy,hosting,mobile,query", 5000, customProxy);
                     }
                     catch { }
                     try
                     {
-                        freeIpJson = SystemHttpGet("https://freeipapi.com/api/json", 5000);
+                        freeIpJson = SystemHttpGet("https://freeipapi.com/api/json", 5000, customProxy);
                     }
                     catch { }
                 }

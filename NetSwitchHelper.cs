@@ -17,12 +17,15 @@ namespace QuickIPSwitch
     internal class AdapterItem
     {
         public string Name;
+        public string DisplayLabel;
         public string Guid;
         public string Description;
         public OperationalStatus Status;
         public AdapterKind Kind;
         public bool IsProxyTun { get { return Kind == AdapterKind.ProxyTun; } }
         public bool IsAccelerator { get { return Kind == AdapterKind.Accelerator; } }
+        public bool IsVirtualProxyEntry; // True for process-level accelerator HTTP proxy (e.g. AK HttpProxy.exe)
+        public int LocalProxyPort;       // e.g. 10727 for AK加速器 HttpProxy.exe
         public int IPv4InterfaceIndex;
         public int IPv6InterfaceIndex;
         public string LocalIPv4;
@@ -32,8 +35,13 @@ namespace QuickIPSwitch
         {
             string kindTag = Kind == AdapterKind.ProxyTun ? "[代理TUN]"
                 : (Kind == AdapterKind.Accelerator ? "[加速器]" : "[物理]");
+            string label = !string.IsNullOrEmpty(DisplayLabel) ? DisplayLabel : Name;
+            if (IsVirtualProxyEntry)
+            {
+                return string.Format("{0} {1} (加速中)", kindTag, label);
+            }
             string tag = Status == OperationalStatus.Up ? "已连接" : "未连接";
-            return string.Format("{0} {1} ({2})", kindTag, Name, tag);
+            return string.Format("{0} {1} ({2})", kindTag, label, tag);
         }
     }
 
@@ -53,15 +61,15 @@ namespace QuickIPSwitch
         {
             "flclash", "clash", "mihomo", "sing-tun", "singbox",
             "v2ray", "nekoray", "nekobox", "hiddify", "wireguard", "tailscale",
-            "zerotier", "meta"
+            "zerotier", "meta", "sakuracat"
         };
 
         private static readonly string[] AcceleratorAdapterKeywords = new[]
         {
+            "verykuai", "vk_tun", "vk_tap", "vk加速器", "vkgame", "vkacc",
+            "ak_tun", "ak_tap", "ak加速器", "akgame", "akacc", "akplatform",
             "netease", "uu_tap", "uu-tun", "uu_tun", "uu加速器", "uu network",
             "leigod", "雷神", "nn_tun", "nn_tap",
-            "vk_tun", "vk_tap", "vk加速器", "vkgame", "vkacc",
-            "ak_tun", "ak_tap", "ak加速器", "akgame", "akacc",
             "qiyou", "qeeyou", "奇游",
             "xunyou", "迅游",
             "heybox", "小黑盒",
@@ -70,38 +78,61 @@ namespace QuickIPSwitch
             "biubiu", "bohe", "薄荷", "xianniu", "鲜牛", "golink", "qimiao", "奇妙", "paopao", "泡泡"
         };
 
-        public static AdapterKind ClassifyAdapter(string name, string description)
+        public static AdapterKind ClassifyAdapter(string name, string description, bool akWintunActive, out string friendlyLabel)
         {
+            friendlyLabel = name;
             string combined = ((name ?? "") + " " + (description ?? "")).ToLowerInvariant();
             string lowerName = (name ?? "").ToLowerInvariant().Trim();
+
+            if (combined.Contains("verykuai"))
+            {
+                friendlyLabel = "VK加速器 · " + name;
+                return AdapterKind.Accelerator;
+            }
+            if (combined.Contains("netease") || combined.Contains("uu_tap") || combined.Contains("uu-tun") || combined.Contains("uu_tun") || combined.Contains("uu加速器") || lowerName == "uu")
+            {
+                friendlyLabel = "网易UU · " + name;
+                return AdapterKind.Accelerator;
+            }
+            if (combined.Contains("leigod") || combined.Contains("雷神") || combined.Contains("nn_tun") || combined.Contains("nn_tap"))
+            {
+                friendlyLabel = "雷神加速器 · " + name;
+                return AdapterKind.Accelerator;
+            }
+            if (combined.Contains("ak_tun") || combined.Contains("ak_tap") || combined.Contains("ak加速器") || combined.Contains("akplatform") || lowerName == "ak")
+            {
+                friendlyLabel = "AK加速器 · " + name;
+                return AdapterKind.Accelerator;
+            }
 
             foreach (string kw in AcceleratorAdapterKeywords)
             {
                 if (combined.Contains(kw)) return AdapterKind.Accelerator;
             }
-            if (lowerName == "uu" || lowerName == "vk" || lowerName == "ak")
-                return AdapterKind.Accelerator;
+            if (lowerName == "vk") return AdapterKind.Accelerator;
 
             foreach (string kw in ProxyTunKeywords)
             {
                 if (combined.Contains(kw)) return AdapterKind.ProxyTun;
             }
+
+            // Generic Wintun / TAP adapter: if AK加速器 (WintunSocks/AK) is running and no clash keyword matched, classify as AK加速器!
             if (combined.Contains("wintun") || combined.Contains("tap-windows") || combined.Contains("tun"))
             {
-                // Generic virtual TUN/TAP defaults to ProxyTun unless named after an accelerator
+                if (akWintunActive)
+                {
+                    friendlyLabel = "AK加速器 · " + name;
+                    return AdapterKind.Accelerator;
+                }
                 return AdapterKind.ProxyTun;
             }
             return AdapterKind.Physical;
         }
 
-        public static bool IsProxyTunAdapter(string name, string description)
+        public static AdapterKind ClassifyAdapter(string name, string description)
         {
-            return ClassifyAdapter(name, description) == AdapterKind.ProxyTun;
-        }
-
-        public static bool IsAcceleratorAdapter(string name, string description)
-        {
-            return ClassifyAdapter(name, description) == AdapterKind.Accelerator;
+            string dummy;
+            return ClassifyAdapter(name, description, ProxyHelper.IsAkWintunActive(), out dummy);
         }
 
         public static string RunPowerShell(string script, out int exitCode, out string stderr)
@@ -158,6 +189,7 @@ namespace QuickIPSwitch
         public static List<AdapterItem> GetAdapters()
         {
             var list = new List<AdapterItem>();
+            bool akActive = ProxyHelper.IsAkWintunActive();
             foreach (NetworkInterface nic in NetworkInterface.GetAllNetworkInterfaces())
             {
                 if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
@@ -185,19 +217,46 @@ namespace QuickIPSwitch
                 }
                 catch { }
 
+                string friendly;
+                AdapterKind kind = ClassifyAdapter(nic.Name, nic.Description, akActive, out friendly);
+
                 list.Add(new AdapterItem
                 {
                     Name = nic.Name,
+                    DisplayLabel = friendly,
                     Guid = nic.Id,
                     Description = nic.Description,
                     Status = nic.OperationalStatus,
-                    Kind = ClassifyAdapter(nic.Name, nic.Description),
+                    Kind = kind,
                     IPv4InterfaceIndex = v4Idx,
                     IPv6InterfaceIndex = v6Idx,
                     LocalIPv4 = locV4,
                     LocalIPv6Global = locV6Global
                 });
             }
+
+            // Inject active process-level accelerator channels (e.g. AK加速器 HttpProxy.exe :10727) directly into dropdown!
+            try
+            {
+                List<AcceleratorChannel> accChannels = ProxyHelper.DiscoverAcceleratorChannels();
+                foreach (AcceleratorChannel ch in accChannels)
+                {
+                    list.Add(new AdapterItem
+                    {
+                        Name = ch.AcceleratorName,
+                        DisplayLabel = ch.Port > 0
+                            ? string.Format("{0} · 端口 {1}", ch.AcceleratorName, ch.Port)
+                            : ch.AcceleratorName,
+                        Guid = "ACC_CHANNEL_" + ch.AcceleratorName + "_" + ch.Port,
+                        Description = ch.WorkerProcess + (ch.Port > 0 ? " (HTTP Proxy :" + ch.Port + ")" : ""),
+                        Status = OperationalStatus.Up,
+                        Kind = AdapterKind.Accelerator,
+                        IsVirtualProxyEntry = true,
+                        LocalProxyPort = ch.Port
+                    });
+                }
+            }
+            catch { }
 
             // Sort priority: Connected Physical > Connected ProxyTun > Connected Accelerator > Disconnected
             list.Sort((a, b) =>
